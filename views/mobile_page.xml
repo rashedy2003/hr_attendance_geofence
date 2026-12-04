@@ -1,0 +1,181 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <template id="mobile_page" name="Mobile Attendance">
+        <html lang="ar" dir="rtl">
+            <head>
+                <meta charset="utf-8"/>
+                <meta name="viewport" content="width=device-width, initial-scale=1"/>
+                <title>تسجيل الحضور</title>
+                <style>
+                    body { font-family: sans-serif; text-align: center; padding-top: 60px; background: #f5f5f5; }
+                    button { padding: 25px 50px; font-size: 24px; border: 0; border-radius: 12px;
+                             background: #714B67; color: #fff; }
+                    button:disabled { opacity: 0.6; }
+                    #result { margin-top: 30px; font-size: 20px; }
+                </style>
+            </head>
+            <body>
+                <h2>أهلاً <t t-esc="employee.name"/></h2>
+                <p>اضغط الزرار لتسجيل الحضور أو الانصراف (بصمة + موقع)</p>
+                <button id="punch_btn" t-att-data-state="employee.attendance_state">
+                    <t t-if="employee.attendance_state == 'checked_in'">تسجيل انصراف</t>
+                    <t t-else="">تسجيل حضور</t>
+                </button>
+                <p><button id="reg_btn" style="font-size:16px;padding:12px 24px;background:#555">تسجيل بصمتي</button></p>
+                <p id="result"></p>
+
+                <script type="text/javascript">
+                    <![CDATA[
+                    var btn = document.getElementById('punch_btn');
+                    var regBtn = document.getElementById('reg_btn');
+                    var result = document.getElementById('result');
+
+                    function show(msg, ok) {
+                        result.textContent = msg;
+                        result.style.color = ok ? 'green' : 'red';
+                    }
+
+                    function b64uToBuf(s) {
+                        s = s.replace(/-/g, '+').replace(/_/g, '/');
+                        while (s.length % 4) s += '=';
+                        var bin = atob(s), b = new Uint8Array(bin.length);
+                        for (var i = 0; i < bin.length; i++) b[i] = bin.charCodeAt(i);
+                        return b.buffer;
+                    }
+
+                    function bufToB64u(buf) {
+                        var b = new Uint8Array(buf), s = '';
+                        for (var i = 0; i < b.length; i++) s += String.fromCharCode(b[i]);
+                        return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+                    }
+
+                    async function rpc(url, params) {
+                        var res = await fetch(url, {
+                            method: 'POST',
+                            headers: {'Content-Type': 'application/json'},
+                            body: JSON.stringify({jsonrpc: '2.0', method: 'call', params: params || {}})
+                        });
+                        var j = await res.json();
+                        return j.result || {};
+                    }
+
+                    function getPos() {
+                        return new Promise(function (resolve, reject) {
+                            navigator.geolocation.getCurrentPosition(
+                                resolve, reject,
+                                {enableHighAccuracy: true, timeout: 15000, maximumAge: 0}
+                            );
+                        });
+                    }
+
+                    // ---------------- تسجيل البصمة ----------------
+                    regBtn.addEventListener('click', async function () {
+                        if (!window.PublicKeyCredential) {
+                            show('المتصفح مش بيدعم البصمة', false);
+                            return;
+                        }
+                        regBtn.disabled = true;
+                        try {
+                            var r = await rpc('/attendance/webauthn/register/options');
+                            if (!r.ok) { show(r.message || 'حصل خطأ', false); return; }
+                            var o = r.options;
+                            o.challenge = b64uToBuf(o.challenge);
+                            o.user.id = b64uToBuf(o.user.id);
+                            (o.excludeCredentials || []).forEach(function (c) { c.id = b64uToBuf(c.id); });
+
+                            var cred = await navigator.credentials.create({publicKey: o});
+                            var payload = {
+                                id: cred.id,
+                                rawId: bufToB64u(cred.rawId),
+                                type: cred.type,
+                                response: {
+                                    clientDataJSON: bufToB64u(cred.response.clientDataJSON),
+                                    attestationObject: bufToB64u(cred.response.attestationObject),
+                                    transports: cred.response.getTransports ? cred.response.getTransports() : []
+                                },
+                                clientExtensionResults: cred.getClientExtensionResults()
+                            };
+                            var v = await rpc('/attendance/webauthn/register/verify',
+                                              {credential: payload, device_name: navigator.platform});
+                            show(v.message || 'حصل خطأ', v.ok);
+                        } catch (e) {
+                            if (e.name === 'InvalidStateError') {
+                                show('البصمة مسجلة بالفعل على الجهاز ده ✅', true);
+                            } else {
+                                show('تم الإلغاء أو حصل خطأ: ' + e.message, false);
+                            }
+                        } finally {
+                            regBtn.disabled = false;
+                        }
+                    });
+
+                    // ---------------- حضور/انصراف: بصمة + GPS ----------------
+                    btn.addEventListener('click', async function () {
+                        if (!window.PublicKeyCredential) {
+                            show('المتصفح مش بيدعم البصمة', false);
+                            return;
+                        }
+                        if (!navigator.geolocation) {
+                            show('المتصفح مش بيدعم تحديد الموقع', false);
+                            return;
+                        }
+                        btn.disabled = true;
+                        try {
+                            // 1) البصمة
+                            show('جاري التحقق من البصمة...', true);
+                            var r = await rpc('/attendance/webauthn/auth/options');
+                            if (!r.ok) { show(r.message || 'حصل خطأ', false); return; }
+                            var o = r.options;
+                            o.challenge = b64uToBuf(o.challenge);
+                            (o.allowCredentials || []).forEach(function (c) { c.id = b64uToBuf(c.id); });
+
+                            var cred = await navigator.credentials.get({publicKey: o});
+                            var resp = {
+                                clientDataJSON: bufToB64u(cred.response.clientDataJSON),
+                                authenticatorData: bufToB64u(cred.response.authenticatorData),
+                                signature: bufToB64u(cred.response.signature)
+                            };
+                            if (cred.response.userHandle) {
+                                resp.userHandle = bufToB64u(cred.response.userHandle);
+                            }
+                            var payload = {
+                                id: cred.id,
+                                rawId: bufToB64u(cred.rawId),
+                                type: cred.type,
+                                response: resp,
+                                clientExtensionResults: cred.getClientExtensionResults()
+                            };
+
+                            // 2) الموقع
+                            show('جاري تحديد موقعك...', true);
+                            var pos = await getPos();
+
+                            // 3) إرسال الاتنين مع بعض
+                            var data = await rpc('/attendance/punch', {
+                                latitude: pos.coords.latitude,
+                                longitude: pos.coords.longitude,
+                                accuracy: pos.coords.accuracy,
+                                credential: payload
+                            });
+                            show(data.message || 'حصل خطأ', data.ok);
+                            if (data.ok) {
+                                btn.textContent = data.state === 'in' ? 'تسجيل انصراف' : 'تسجيل حضور';
+                            }
+                        } catch (e) {
+                            if (e.name === 'NotAllowedError') {
+                                show('تم إلغاء البصمة أو رفض الصلاحية', false);
+                            } else if (e.code !== undefined && e.message) {
+                                show('مقدرتش أجيب موقعك: ' + e.message, false);
+                            } else {
+                                show('حصل خطأ: ' + e.message, false);
+                            }
+                        } finally {
+                            btn.disabled = false;
+                        }
+                    });
+                    ]]>
+                </script>
+            </body>
+        </html>
+    </template>
+</odoo>
